@@ -1,0 +1,11 @@
+{
+  "output_dir": "./wiznote-backup",
+  "electron_dir": "~/Library/Application Support/WizNote",
+  "legacy_root": "~/.wiznote",
+  "source": "auto",
+  "incremental": true,
+  "full_resync": false,
+  "skip_deleted": true,
+  "write_frontmatter": true,
+  "body_width": 0
+}

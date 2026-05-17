@@ -1,0 +1,59 @@
+# 虚拟环境（用 requirements.txt 重建）
+.venv/
+venv/
+env/
+.env/
+
+# Python 编译与缓存
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+
+# 打包 / 安装产物
+build/
+dist/
+*.egg-info/
+.eggs/
+*.egg
+
+# 测试与覆盖率
+.pytest_cache/
+.coverage
+.coverage.*
+htmlcov/
+.tox/
+.nox/
+
+# 类型检查 / 格式化工具缓存
+.mypy_cache/
+.ruff_cache/
+.pytype/
+
+# 本地配置（保留 wiznote-export.config.example.json）
+wiznote-export.config.json
+*.local.json
+
+# 本地调试导出目录（若在项目内指定 -o）
+wiznote-backup/
+wiznote-backup-test/
+
+# 测试夹具（若本地添加真实数据样本，勿提交）
+tests/fixtures/
+tests/data/
+tests/**/*.db
+tests/**/*.sqlite
+
+# 日志与临时文件
+*.log
+audit.log
+.DS_Store
+Thumbs.db
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
