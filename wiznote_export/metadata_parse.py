@@ -63,7 +63,7 @@ def _is_suspicious_char(ch: str) -> bool:
 def _has_bad_chars(text: str) -> bool:
     for ch in text:
         o = ord(ch)
-        if o < 32 and ch not in "\t":
+        if o < 32 and ch not in "\t\n\r":
             return True
         if 0xD800 <= o <= 0xDFFF:
             return True
@@ -172,11 +172,39 @@ def parse_title_from_chunk(chunk: bytes) -> str:
     return ""
 
 
+def _clean_utf16_path_bytes(raw: bytes) -> bytes:
+    """
+    清理 UTF-16LE 路径字节中混入的格式字节（如 WizNote 序列化格式的 \\x05 等）。
+    具体处理：
+    - 若某 2 字节对的高字节为 \\x01-\\x09（疑似格式字节泄露），且低字节为 \\x2F（ASCII /），
+      则将该对替换为 \\x2F\\x00（正确的 UTF-16LE 斜杠），从而恢复被污染的路径分隔符。
+    - 若高字节为 \\x01-\\x09 但低字节不是 \\x2F，则截断路径（防止乱码字符扩散）。
+    """
+    if len(raw) % 2:
+        raw = raw[:-1]
+    out = bytearray()
+    for i in range(0, len(raw), 2):
+        lo, hi = raw[i], raw[i + 1]
+        if 0x01 <= hi <= 0x09:
+            if lo == 0x2F:
+                # 低字节是 '/'，修复为正确的 UTF-16LE '/'
+                out += b"\x2f\x00"
+            else:
+                # 其他格式字节污染，截断
+                break
+        else:
+            out += bytes([lo, hi])
+    return bytes(out)
+
+
 def _extract_utf16_path(raw: bytes) -> str:
     while raw.endswith(b"\x00"):
         raw = raw[:-1]
     if len(raw) % 2:
         raw = raw[:-1]
+    if len(raw) < 2:
+        return ""
+    raw = _clean_utf16_path_bytes(raw)
     if len(raw) < 2:
         return ""
     try:
@@ -359,6 +387,121 @@ def sanitize_category(category: str) -> str:
     if not segments:
         return ""
     return "/" + "/".join(segments)
+
+
+# ---- LevelDB（V8 序列化）分类解析 ----
+
+# 默认根目录名，不作为有效分类
+_LEVELDB_ROOT_NAMES = {
+    "My Notes",
+    "My Sticky Notes",
+    "My Tasks",
+    "Inbox",
+    "My Events",
+}
+
+# 明显的乱码字符区段：印度系、数学/技术符号、注音、CJK 扩展A、
+# 私用区、半角变体、拉丁扩展B、谚文兼容、各种少数民族文字附加符号等。
+# 这些字符出现在目录段中，几乎可断定为 UTF-16 解码错位产生的乱码。
+_LEVELDB_JUNK_RE = re.compile(
+    r"[\u0180-\u024f\u0250-\u02af\u0370-\u03ff\u0400-\u052f"
+    r"\u0530-\u058f\u0590-\u05ff\u0600-\u08ff\u0900-\u0fff"
+    r"\u1000-\u109f\u1700-\u18ff\u1d00-\u1dbf\u1e00-\u1fff"
+    r"\u2000-\u206f\u2070-\u209f\u20a0-\u20cf\u2100-\u214f"
+    r"\u2150-\u218f\u2190-\u21ff\u2200-\u22ff\u2300-\u23ff"
+    r"\u2460-\u24ff\u2500-\u257f\u2580-\u259f\u25a0-\u25ff"
+    r"\u2600-\u26ff\u2700-\u27bf\u2e00-\u2e7f\u3000\u3030-\u303f"
+    r"\u3040-\u30ff\u3100-\u312f\u3130-\u318f\u31a0-\u31bf"
+    r"\u3400-\u4dbf\ua000-\uabff\uac00-\ud7af\uf900-\ufaff"
+    r"\ufb00-\ufdff\ufe00-\ufe0f\ufe30-\ufe4f\uff61-\uff9f\uffa0-\uffdc\uffe0-\uffef]"
+)
+
+# URL 类首段识别：域名格式或含斜杠的路径（说明 category 字段被 URL 污染）
+_URL_SEGMENT_RE = re.compile(
+    r"^(https?://|ftp://)"
+    r"|[a-z0-9\-]+\.(com|net|org|cn|io|html?|php|asp|aspx|jsp)(/|$)",
+    re.IGNORECASE,
+)
+
+
+def _leveldb_segment_ok(segment: str) -> bool:
+    """判定 LevelDB 解析出的单个目录段是否可信（无乱码、非 URL）。"""
+    if not segment or "@" in segment:
+        return False
+    if _CONTROL_CHARS.search(segment) or _has_bad_chars(segment):
+        return False
+    if _LEVELDB_JUNK_RE.search(segment):
+        return False
+    # URL 类字符串（如 open.163.com、http://...）不是合法目录名
+    if _URL_SEGMENT_RE.search(segment):
+        return False
+    return True
+
+
+def clean_leveldb_category(category: str) -> str:
+    """
+    清理 LevelDB（V8 UTF-16 串）解析出的分类路径。
+    遇到乱码/无效目录段即截断，保留前面可信的顶层目录，避免层级错乱。
+    返回规范化路径（不带尾部斜杠），无有效段时返回空串。
+    """
+    if not category or not category.startswith("/"):
+        return ""
+    segments: List[str] = []
+    for seg in category.strip("/").split("/"):
+        seg = seg.strip().rstrip("\x00").strip()
+        if not seg or not _leveldb_segment_ok(seg):
+            break
+        if seg in _LEVELDB_ROOT_NAMES:
+            break
+        segments.append(seg)
+    if not segments:
+        return ""
+    return "/" + "/".join(segments)
+
+
+def read_v8_varint(data: bytes, pos: int) -> Tuple[int, int]:
+    """读取 V8 序列化的 varint，返回 (值, 新位置)。"""
+    result = 0
+    shift = 0
+    while pos < len(data):
+        b = data[pos]
+        pos += 1
+        result |= (b & 0x7F) << shift
+        if not (b & 0x80):
+            break
+        shift += 7
+    return result, pos
+
+
+def extract_v8_string(data: bytes, pos: int) -> str:
+    """
+    从 pos 处读取 V8 序列化字符串值。
+    pos 指向 string tag：0x22='"'(单字节串 latin1/utf-8)，0x63='c'(双字节串 UTF-16LE)。
+    """
+    if pos >= len(data):
+        return ""
+    tag = data[pos]
+    if tag == 0x22:  # OneByteString
+        length, p = read_v8_varint(data, pos + 1)
+        if length <= 0 or length > 500 or p + length > len(data):
+            return ""
+        raw = data[p : p + length]
+        try:
+            return raw.decode("utf-8")
+        except UnicodeDecodeError:
+            return raw.decode("latin1", "replace")
+    if tag == 0x63:  # TwoByteString (UTF-16LE)
+        length, p = read_v8_varint(data, pos + 1)
+        if length <= 0 or length > 1000 or p + length > len(data):
+            return ""
+        raw = data[p : p + length]
+        if len(raw) % 2:
+            raw = raw[:-1]
+        try:
+            return raw.decode("utf-16-le", "replace")
+        except UnicodeDecodeError:
+            return ""
+    return ""
 
 
 def is_note_metadata_chunk(chunk: bytes) -> bool:

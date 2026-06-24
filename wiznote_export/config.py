@@ -73,7 +73,7 @@ class ExportConfig:
             return cls.from_dict(json.load(f))
 
 
-def _iter_leveldb_dirs(idb_dir: Path):
+def iter_leveldb_dirs(idb_dir: Path):
     """检测 IndexedDB 是否含可读 LevelDB 目录（与 electron 解析器一致）。"""
     if not idb_dir.exists():
         return
@@ -94,7 +94,7 @@ def detect_source(config: ExportConfig) -> str:
     if config.source != "auto":
         return config.source
     idb = config.electron_dir / "IndexedDB"
-    if idb.exists() and any(_iter_leveldb_dirs(idb)):
+    if idb.exists() and any(iter_leveldb_dirs(idb)):
         return "electron"
     if config.legacy_root.exists() and any(config.legacy_root.iterdir()):
         return "legacy"

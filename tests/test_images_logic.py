@@ -5,7 +5,10 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from wiznote_export.images import localize_images
+from wiznote_export.images import (
+    _extract_image_from_cache_file,
+    localize_images,
+)
 
 
 class ImagesLogicTests(unittest.TestCase):
@@ -16,18 +19,66 @@ class ImagesLogicTests(unittest.TestCase):
             note_dir = Path(tmp)
             with patch(
                 "wiznote_export.images._try_copy_image",
-                return_value=False,
+                return_value=None,
             ):
                 new_html, new_md = localize_images(
                     html,
                     md,
                     note_dir=note_dir,
-                    electron_dir=None,
                     legacy_note_zip=None,
                 )
             self.assertIn("index_files/missing.png", new_html)
             self.assertIn("index_files/missing.png", new_md)
             self.assertNotIn("images/missing.png", new_md)
+
+    def test_suffix_change_uses_written_path(self):
+        """魔术头与原始后缀不一致时，Markdown 应引用实际写入的文件名。"""
+        html = '<p><img src="http://example.com/photo.bin" alt="x"></p>'
+        md = "![](http://example.com/photo.bin)"
+        png_magic = b"\x89PNG\r\n\x1a\n" + b"\x00" * 200
+        with tempfile.TemporaryDirectory() as tmp:
+            note_dir = Path(tmp)
+            (note_dir / "images").mkdir()
+            cache_file = Path(tmp) / "cache_blob"
+            cache_file.write_bytes(png_magic)
+            dest = note_dir / "images" / "photo.bin"
+            written = _extract_image_from_cache_file(
+                cache_file, dest, "photo.bin", raw=png_magic
+            )
+            self.assertIsNotNone(written)
+            self.assertEqual(written.name, "photo.png")
+            self.assertTrue(written.exists())
+
+            with patch(
+                "wiznote_export.images._try_copy_image",
+                return_value=written,
+            ):
+                new_html, new_md = localize_images(
+                    html,
+                    md,
+                    note_dir=note_dir,
+                )
+            self.assertIn("images/photo.png", new_html)
+            self.assertIn("images/photo.png", new_md)
+            self.assertNotIn("photo.bin", new_md)
+
+    def test_localize_images_accepts_electron_dir_for_compat(self):
+        html = '<p><img src="http://example.com/none.png" alt="x"></p>'
+        md = "![](http://example.com/none.png)"
+        with tempfile.TemporaryDirectory() as tmp:
+            note_dir = Path(tmp)
+            with patch(
+                "wiznote_export.images._try_copy_image",
+                return_value=None,
+            ):
+                new_html, new_md = localize_images(
+                    html,
+                    md,
+                    note_dir=note_dir,
+                    electron_dir=note_dir,
+                )
+            self.assertIn("http://example.com/none.png", new_html)
+            self.assertIn("http://example.com/none.png", new_md)
 
 
 if __name__ == "__main__":

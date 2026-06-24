@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Optional
 
 from .html_preprocess import extract_body_html, preprocess_wiz_html
-from .images import localize_images
+from .images import CacheImageIndex, SWCacheImageIndex, localize_images
 from .metadata_parse import (
     _segment_looks_valid,
     is_valid_title,
@@ -118,8 +118,10 @@ def build_markdown(
     write_frontmatter: bool = True,
     body_width: int = 0,
     note_dir: Optional[Path] = None,
+    cache_index: Optional[CacheImageIndex] = None,
     electron_dir: Optional[Path] = None,
     legacy_note_dir: Optional[Path] = None,
+    sw_cache_index: Optional[SWCacheImageIndex] = None,
 ) -> str:
     html = note.html or ""
     body = html_to_markdown(html, body_width=body_width)
@@ -129,8 +131,11 @@ def build_markdown(
             html,
             body,
             note_dir=note_dir,
+            cache_index=cache_index,
             electron_dir=electron_dir,
             legacy_note_zip=legacy_note_dir,
+            sw_cache_index=sw_cache_index,
+            doc_guid=note.doc_guid,
         )
 
     if not write_frontmatter:

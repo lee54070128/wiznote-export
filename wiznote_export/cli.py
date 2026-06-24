@@ -131,11 +131,8 @@ def cmd_status(args: argparse.Namespace) -> int:
     if not state_path.exists():
         logger.error("未找到状态库: %s", state_path)
         return 1
-    state = ExportState(state_path)
-    try:
+    with ExportState(state_path) as state:
         summary = state.summary()
-    finally:
-        state.close()
     print(json.dumps(summary, ensure_ascii=False, indent=2))
     last = args.output.expanduser() / ".wiznote-export" / "last_run.json"
     if last.exists():

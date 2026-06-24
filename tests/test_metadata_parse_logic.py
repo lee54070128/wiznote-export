@@ -2,7 +2,7 @@
 
 import unittest
 
-from wiznote_export.constants import INDEXEDDB_CHUNK_WINDOW
+from wiznote_export.constants import EXPORT_LOGIC_VERSION, INDEXEDDB_CHUNK_WINDOW
 from wiznote_export.metadata_parse import (
     DOC_META_RE,
     is_note_metadata_chunk,
@@ -55,7 +55,7 @@ class MetadataParseLogicTests(unittest.TestCase):
 
     def test_fingerprint_includes_logic_version(self):
         n = NoteRecord(kb_guid="k", doc_guid="d", html="<p>x</p>")
-        self.assertTrue(n.fingerprint.startswith("2|"))
+        self.assertTrue(n.fingerprint.startswith(f"{EXPORT_LOGIC_VERSION}|"))
 
 
 if __name__ == "__main__":
