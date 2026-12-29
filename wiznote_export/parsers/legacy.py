@@ -9,7 +9,11 @@ from typing import Dict, List, Tuple
 from ..metadata_parse import sanitize_category, sanitize_title
 from ..models import NoteRecord
 
+from ..path_safety import read_bounded, require_plain_path
+
 HTML_TITLE_RE = re.compile(r"<title[^>]*>([^<]+)</title>", re.IGNORECASE)
+LEGACY_BODY_LIMIT = 32 * 1024 * 1024
+_GUID_RE = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", re.IGNORECASE)
 
 
 def _find_account_dirs(legacy_root: Path) -> List[Path]:
@@ -23,20 +27,24 @@ def _find_account_dirs(legacy_root: Path) -> List[Path]:
 
 
 def _read_note_zip(notes_dir: Path, guid: str) -> str:
-    note_path = notes_dir / guid
-    if not note_path.exists():
+    if not isinstance(guid, str) or not _GUID_RE.fullmatch(guid):
         return ""
     try:
-        with zipfile.ZipFile(note_path, "r") as zf:
-            if "index.html" in zf.namelist():
-                return zf.read("index.html").decode("utf-8", errors="replace")
-    except zipfile.BadZipFile:
+        note_path = require_plain_path(notes_dir / guid)
+        if not note_path.is_file() or note_path.stat().st_size > LEGACY_BODY_LIMIT:
+            return ""
+        if zipfile.is_zipfile(note_path):
+            with zipfile.ZipFile(note_path) as archive, archive.open("index.html") as stream:
+                data = stream.read(LEGACY_BODY_LIMIT + 1)
+        else:
+            data = read_bounded(note_path, LEGACY_BODY_LIMIT)
+        if len(data) <= LEGACY_BODY_LIMIT:
+            if data.startswith((b"\xff\xfe", b"\xfe\xff")):
+                return data.decode("utf-16")
+            return data.decode("utf-8-sig")
+    except (OSError, ValueError, RuntimeError, KeyError, zipfile.BadZipFile):
         pass
-    # 部分笔记可能未压缩
-    try:
-        return note_path.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return ""
+    return ""
 
 
 def _legacy_document_sql(conn: sqlite3.Connection) -> str:
@@ -58,11 +66,14 @@ def _legacy_document_sql(conn: sqlite3.Connection) -> str:
 def load_legacy_notes(legacy_root: Path) -> Dict[Tuple[str, str], NoteRecord]:
     """从旧版 ~/.wiznote 目录加载笔记。"""
     records: Dict[Tuple[str, str], NoteRecord] = {}
-    for account_dir in _find_account_dirs(legacy_root):
+    for account_dir in _find_account_dirs(legacy_root.expanduser().resolve()):
         data_dir = account_dir / "data"
-        db_path = data_dir / "index.db"
-        notes_dir = data_dir / "notes"
-        conn = sqlite3.connect(str(db_path))
+        try:
+            db_path = require_plain_path(data_dir / "index.db")
+            notes_dir = require_plain_path(data_dir / "notes")
+        except ValueError:
+            continue
+        conn = sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True)
         conn.row_factory = sqlite3.Row
         try:
             rows = conn.execute(_legacy_document_sql(conn)).fetchall()
@@ -72,6 +83,8 @@ def load_legacy_notes(legacy_root: Path) -> Dict[Tuple[str, str], NoteRecord]:
         kb_guid = account_dir.name
         for row in rows:
             doc = row["DOCUMENT_GUID"]
+            if not isinstance(doc, str) or not _GUID_RE.fullmatch(doc):
+                continue
             html = _read_note_zip(notes_dir, doc)
             title = row["DOCUMENT_TITLE"] or ""
             if not title and html:

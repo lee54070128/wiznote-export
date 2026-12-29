@@ -57,11 +57,30 @@ def safe_mkdir(path: Path, *, parents: bool = True) -> None:
         pass
 
 
+def require_plain_path(path: Path) -> Path:
+    """拒绝可信根目录以下的符号链接；调用方应先规范化根目录。"""
+    for component in (*reversed(path.parents), path):
+        if component.is_symlink():
+            raise ValueError(f"拒绝符号链接: {component}")
+    return path
+
+
+def read_bounded(path: Path, limit: int) -> bytes:
+    if not path.is_file() or path.is_symlink():
+        raise ValueError(f"不是普通文件: {path}")
+    with path.open("rb") as stream:
+        data = stream.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError(f"文件超过读取上限: {path}")
+    return data
+
+
 def ensure_image_dest(note_dir: Path, filename: str) -> Path:
-    """图片目标路径必须位于 note_dir/images/ 下。"""
-    images_dir = note_dir / "images"
-    safe_mkdir(images_dir)
-    dest = images_dir / filename
-    if not is_path_within(dest.resolve(), note_dir.resolve()):
-        raise ValueError(f"图片路径越界: {filename}")
+    """图片目标必须是可信 images 目录下的单个文件。"""
+    if not filename or filename in (".", "..") or Path(filename).name != filename or "\\" in filename:
+        raise ValueError(f"无效图片文件名: {filename}")
+    images_dir = require_plain_path(note_dir / "images")
+    dest = require_plain_path(images_dir / filename)
+    if not images_dir.is_dir():
+        images_dir.mkdir(exist_ok=True)
     return dest

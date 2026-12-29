@@ -1,14 +1,16 @@
 from __future__ import annotations
 
+import os
 import re
-import shutil
 import zipfile
+from hashlib import sha256
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Dict, List, Optional, Tuple
 from urllib.parse import unquote
 
 from .constants import MAX_CACHE_FILE_READ_BYTES, MAX_IMAGE_WRITE_BYTES
-from .path_safety import ensure_image_dest
+from .path_safety import ensure_image_dest, read_bounded, require_plain_path
 
 IMG_SRC_RE = re.compile(
     r'<img([^>]*)\bsrc="([^"]+)"([^>]*)>',
@@ -39,11 +41,7 @@ def _safe_image_name(name: str) -> str:
 
 def _read_file_bounded(path: Path, limit: int = MAX_CACHE_FILE_READ_BYTES) -> bytes:
     """分块读取上限，避免将整个超大缓存文件载入内存。"""
-    size = path.stat().st_size
-    if size <= limit:
-        return path.read_bytes()
-    with path.open("rb") as f:
-        return f.read(limit)
+    return read_bounded(path, limit)
 
 
 def collect_image_refs(html: str) -> List[str]:
@@ -84,7 +82,7 @@ class CacheImageIndex:
         self._paths: List[Path] = []
         if cache_dir and cache_dir.is_dir():
             for path in cache_dir.rglob("*"):
-                if not path.is_file():
+                if path.is_symlink() or not path.is_file():
                     continue
                 self._paths.append(path)
 
@@ -114,7 +112,7 @@ class CacheImageIndex:
             if not raw:
                 continue
             if name_b in raw or src_b in raw:
-                written = _extract_image_from_cache_file(path, dest, name, raw=raw)
+                written = _extract_image_from_cache_file(path, dest, name)
                 if written:
                     return written
         return None
@@ -142,7 +140,7 @@ class SWCacheImageIndex:
 
     def _build(self, sw_cache_dir: Path) -> None:
         for path in sw_cache_dir.iterdir():
-            if not path.is_file():
+            if path.is_symlink() or not path.is_file():
                 continue
             try:
                 with path.open("rb") as f:
@@ -170,8 +168,8 @@ class SWCacheImageIndex:
             if path is None:
                 continue
             try:
-                raw = path.read_bytes()
-            except OSError:
+                raw = _read_file_bounded(path)
+            except (OSError, ValueError):
                 continue
             written = _extract_image_from_cache_file(path, dest, candidate, raw=raw)
             if written:
@@ -198,18 +196,21 @@ def localize_images(
     if cache_index is None and electron_dir:
         cache_index = CacheImageIndex(electron_dir / "Cache")
 
+    note_dir = note_dir.resolve()
     for src in collect_image_refs(html):
         if src in src_map:
             continue
         filename = _safe_image_name(src)
-        dest = ensure_image_dest(note_dir, filename)
-        written: Optional[Path] = None
-        if dest.exists():
-            written = dest
-        else:
+        if doc_guid:
+            token = sha256(f"{doc_guid}\0{src}".encode()).hexdigest()[:16]
+            filename = f"{token}_{filename}"
+        try:
+            dest = ensure_image_dest(note_dir, filename)
             written = _try_copy_image(
                 src, dest, cache_index, legacy_note_zip, sw_cache_index, doc_guid
             )
+        except (ValueError, OSError):
+            written = None
         if written and written.exists():
             src_map[src] = f"images/{written.name}"
         else:
@@ -232,19 +233,21 @@ def _try_copy_image(
         m = INDEX_FILES_RE.search(src)
         if m:
             member = f"index_files/{m.group(1)}"
-            if legacy_note_zip.is_dir():
-                inner = legacy_note_zip / member
-                if inner.is_file():
-                    shutil.copy2(inner, dest)
-                    return dest
-            else:
-                try:
-                    with zipfile.ZipFile(legacy_note_zip, "r") as zf:
-                        if member in zf.namelist():
-                            dest.write_bytes(zf.read(member))
-                            return dest
-                except zipfile.BadZipFile:
-                    pass
+            try:
+                archive_path = require_plain_path(legacy_note_zip)
+                parts = m.group(1).split("/")
+                if any(part in ("", ".", "..") or "\\" in part for part in parts):
+                    return None
+                if archive_path.is_dir():
+                    inner = require_plain_path(archive_path / member)
+                    data = read_bounded(inner, MAX_IMAGE_WRITE_BYTES)
+                    return _store_image(dest, data)
+                if archive_path.is_file() and archive_path.stat().st_size <= MAX_CACHE_FILE_READ_BYTES:
+                    with zipfile.ZipFile(archive_path) as archive, archive.open(member) as stream:
+                        data = stream.read(MAX_IMAGE_WRITE_BYTES + 1)
+                    return _store_image(dest, data)
+            except (OSError, ValueError, KeyError, RuntimeError, zipfile.BadZipFile):
+                pass
 
     # 优先从 SW Cache 查找（精确匹配 note_guid + filename）
     if sw_cache_index and doc_guid:
@@ -260,6 +263,31 @@ def _try_copy_image(
     return None
 
 
+def _store_image(dest: Path, data: bytes) -> Optional[Path]:
+    if not data or len(data) > MAX_IMAGE_WRITE_BYTES:
+        return None
+    dest = ensure_image_dest(dest.parent.parent.resolve(), dest.name)
+    if dest.exists():
+        if read_bounded(dest, MAX_IMAGE_WRITE_BYTES) == data:
+            return dest
+        suffix = sha256(data).hexdigest()[:16]
+        dest = ensure_image_dest(dest.parent.parent, f"{dest.stem}_{suffix}{dest.suffix}")
+        if dest.exists():
+            return dest if read_bounded(dest, MAX_IMAGE_WRITE_BYTES) == data else None
+    temp = None
+    try:
+        with NamedTemporaryFile(dir=dest.parent, delete=False) as stream:
+            temp = Path(stream.name)
+            stream.write(data)
+        os.link(temp, dest)
+    except FileExistsError:
+        return None
+    finally:
+        if temp is not None:
+            temp.unlink(missing_ok=True)
+    return dest
+
+
 def _extract_image_from_cache_file(
     cache_file: Path,
     dest: Path,
@@ -271,7 +299,7 @@ def _extract_image_from_cache_file(
             if cache_file.stat().st_size > MAX_CACHE_FILE_READ_BYTES:
                 return None
             raw = _read_file_bounded(cache_file)
-    except OSError:
+    except (OSError, ValueError):
         return None
     for magic, ext in [
         (b"\x89PNG", ".png"),
@@ -281,9 +309,8 @@ def _extract_image_from_cache_file(
     ]:
         idx = raw.find(magic)
         if idx >= 0:
-            data = raw[idx:]
-            if len(data) > 100:
-                out = dest.with_suffix(ext) if dest.suffix != ext else dest
-                out.write_bytes(data[: min(len(data), MAX_IMAGE_WRITE_BYTES)])
-                return out
+            if ext == ".webp" and raw[idx + 8:idx + 12] != b"WEBP":
+                continue
+            if 100 < len(raw) - idx <= MAX_IMAGE_WRITE_BYTES:
+                return _store_image(dest.with_suffix(ext), raw[idx:])
     return None

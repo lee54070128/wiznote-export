@@ -7,5 +7,7 @@
   "full_resync": false,
   "skip_deleted": true,
   "write_frontmatter": true,
-  "body_width": 0
+  "body_width": 0,
+  "category_source": null,
+  "category_overrides": {}
 }

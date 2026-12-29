@@ -57,6 +57,21 @@ class MetadataParseLogicTests(unittest.TestCase):
         n = NoteRecord(kb_guid="k", doc_guid="d", html="<p>x</p>")
         self.assertTrue(n.fingerprint.startswith(f"{EXPORT_LOGIC_VERSION}|"))
 
+    def test_fingerprint_changes_when_category_changes(self):
+        note = NoteRecord(kb_guid="k", doc_guid="d", category="/旧分类")
+        original = note.fingerprint
+        note.category = "/新分类"
+        self.assertNotEqual(note.fingerprint, original)
+
+    def test_fingerprint_changes_for_same_length_body_and_title(self):
+        note = NoteRecord(kb_guid="k", doc_guid="d", title="Title A", html="<p>a</p>")
+        original = note.fingerprint
+        note.html = "<p>b</p>"
+        self.assertNotEqual(note.fingerprint, original)
+        body_only = note.fingerprint
+        note.title = "Title B"
+        self.assertNotEqual(note.fingerprint, body_only)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -12,9 +12,9 @@ class ConverterLogicTests(unittest.TestCase):
         md = html_to_markdown(html)
         self.assertIn("ok", md)
 
-    def test_category_invalid_falls_back_to_uncategorized(self):
+    def test_category_invalid_keeps_only_trusted_ancestor(self):
         path = category_to_relative_path("/Notes/́郰.坏段/分类A")
-        self.assertEqual(path, Path("Notes") / "分类A")
+        self.assertEqual(path, Path("Notes"))
 
     def test_category_empty_is_uncategorized(self):
         self.assertEqual(category_to_relative_path(""), Path("未分类"))

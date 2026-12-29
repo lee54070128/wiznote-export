@@ -1,9 +1,9 @@
 from __future__ import annotations
 
+from html import unescape
+import json
 import re
 from typing import Optional
-
-from .constants import HTML_ESCAPE_PROBE_CHARS
 
 DOWNLOAD_URL_RE = re.compile(
     r"/ks/note/download/([0-9a-f-]{36})/([0-9a-f-]{36})"
@@ -11,27 +11,33 @@ DOWNLOAD_URL_RE = re.compile(
 HISTORY_VIEW_URL_RE = re.compile(
     r"/ks/history/view/([0-9a-f-]{36})/([0-9a-f-]{36})"
 )
+_HTML_START_RE = re.compile(rb"<html(?=[\s>])", re.IGNORECASE)
 _HTML_END_RE = re.compile(rb"</html>\s*(?:\\n\\n|\"|,|\x00)", re.IGNORECASE)
-_HTML_FIELD_MARKER = '"html":"'
+_HTML_FIELD_RE = re.compile(rb'"html"\s*:\s*(")')
+_HTML_CLOSE_RE = re.compile("</html>", re.IGNORECASE)
 
 
-def extract_html_from_cache(raw: bytes) -> Optional[str]:
-    """从 Chromium 缓存条目中提取并还原笔记 HTML。支持 download/history 两种接口。"""
-    if b"/ks/note/download/" not in raw and b"/ks/history/view/" not in raw:
+def extract_html_from_cache(raw: bytes, *, require_note_url: bool = True) -> Optional[str]:
+    """从 Chromium 缓存条目中提取 download/history 接口的笔记 HTML。"""
+    if require_note_url and b"/ks/note/download/" not in raw and b"/ks/history/view/" not in raw:
         return None
 
-    by_tag = _extract_html_by_tag(raw)
-    if by_tag:
-        return by_tag
-    return _extract_html_by_json_field(raw)
+    field = _HTML_FIELD_RE.search(raw)
+    start = _HTML_START_RE.search(raw)
+    if field and (not start or field.start() < start.start()):
+        # 缓存二进制后缀可能不是 UTF-8；只校验 JSON 字符串实际消耗的字节。
+        text = raw[field.start(1) :].decode("utf-8", "surrogateescape")
+        try:
+            html, end = json.JSONDecoder().raw_decode(text)
+            text[:end].encode("utf-8")
+            html.encode("utf-8")  # 拒绝 JSON 中孤立的 \uD800 等代理字符
+        except (ValueError, UnicodeError):
+            return None
+        return _normalize_html_text(html)
+    return _extract_html_by_tag(raw, start.start()) if start else None
 
 
-def _extract_html_by_tag(raw: bytes) -> Optional[str]:
-    """从原始字节中的 <html ... </html> 片段提取正文。"""
-    start = raw.lower().find(b"<html")
-    if start < 0:
-        return None
-
+def _extract_html_by_tag(raw: bytes, start: int) -> Optional[str]:
     end_match = _HTML_END_RE.search(raw, start)
     if end_match:
         end = end_match.start() + len(b"</html>")
@@ -44,69 +50,19 @@ def _extract_html_by_tag(raw: bytes) -> Optional[str]:
     snippet = raw[start:end]
     if len(snippet) < 50:
         return None
-
-    text = snippet.decode("utf-8", errors="replace")
-    return _normalize_html_text(text)
-
-
-def _extract_html_by_json_field(raw: bytes) -> Optional[str]:
-    """
-    从缓存 JSON 载荷的 html 字段提取正文。
-    典型形态：{"noteData":{"html":"<!doctype html>..."}}
-    """
-    text = raw.decode("latin-1", errors="ignore")
-    idx = text.find(_HTML_FIELD_MARKER)
-    if idx < 0:
+    try:
+        return _normalize_html_text(snippet.decode("utf-8"))
+    except UnicodeError:
         return None
-    start = idx + len(_HTML_FIELD_MARKER)
-    escaped = []
-    i = start
-    while i < len(text):
-        ch = text[i]
-        if ch == "\\":
-            if i + 1 < len(text):
-                escaped.append(text[i])
-                escaped.append(text[i + 1])
-                i += 2
-                continue
-            return None
-        if ch == '"':
-            break
-        escaped.append(ch)
-        i += 1
-    if not escaped:
-        return None
-    escaped_text = "".join(escaped)
-    decoded = (
-        escaped_text.replace("\\r\\n", "\n")
-        .replace("\\n", "\n")
-        .replace("\\t", "\t")
-        .replace('\\"', '"')
-        .replace("\\\\", "\\")
-    )
-    return _normalize_html_text(decoded)
 
 
 def _normalize_html_text(text: str) -> Optional[str]:
-    # 缓存中常见：HTML 嵌在 JSON 字符串里（\\n 而非真实换行）
-    if "\\n" in text[:HTML_ESCAPE_PROBE_CHARS] or '\\"' in text[:HTML_ESCAPE_PROBE_CHARS]:
-        text = (
-            text.replace("\\r\\n", "\n")
-            .replace("\\n", "\n")
-            .replace("\\t", "\t")
-            .replace('\\"', '"')
-            .replace("\\\\", "\\")
-        )
-
-    text = text.replace("\x00", "")
-    lowered = text.lower()
-    if "<html" not in lowered:
+    if not re.search(r"<html(?=[\s>])", text, re.IGNORECASE):
         return None
-    # 与现有逻辑对齐：若包含 </html>，截断到闭合标签，避免尾部二进制残留
-    if "</html>" in lowered:
-        end = lowered.rfind("</html>") + len("</html>")
-        text = text[:end]
-    return text
+    end = 0
+    for match in _HTML_CLOSE_RE.finditer(text):
+        end = match.end()
+    return text[:end] if end else text
 
 
 def extract_title_from_html(html: str) -> str:
@@ -133,7 +89,7 @@ def extract_title_from_html(html: str) -> str:
     if m:
         tail = html[m.end() : m.end() + 4000]
         for tag in ("h1", "h2", "p", "div"):
-            m2 = re.search(rf"<{tag}[^>]*>([^<]{2,200})</{tag}>", tail, re.I)
+            m2 = re.search(rf"<{tag}[^>]*>([^<]{{2,200}})</{tag}>", tail, re.I)
             if m2:
                 title = _clean_text(m2.group(1))
                 if title and len(title) >= 2:
@@ -142,6 +98,6 @@ def extract_title_from_html(html: str) -> str:
 
 
 def _clean_text(value: str) -> str:
-    value = value.replace("\x00", "").strip()
+    value = unescape(value).replace("\x00", "").strip()
     value = re.sub(r"\s+", " ", value)
     return value

@@ -3,19 +3,16 @@ from __future__ import annotations
 import html2text
 import json
 import re
+import unicodedata
+from itertools import count
 from pathlib import Path
 from typing import Optional
 
 from .html_preprocess import extract_body_html, preprocess_wiz_html
 from .images import CacheImageIndex, SWCacheImageIndex, localize_images
-from .metadata_parse import (
-    _segment_looks_valid,
-    is_valid_title,
-    repair_category_path,
-    sanitize_category,
-)
+from .metadata_parse import is_valid_title, sanitize_category
 from .models import NoteRecord
-from .path_safety import ensure_under_output_dir, safe_category_segments, safe_mkdir
+from .path_safety import require_plain_path, safe_mkdir
 
 INVALID_FS_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f"]')
 _BINARY_RUN = re.compile(r"[\x00-\x08\x0e-\x1f]{4,}")
@@ -37,16 +34,15 @@ def sanitize_filename(name: str, fallback: str = "untitled") -> str:
 def category_to_relative_path(category: str) -> Path:
     if not category:
         return Path("未分类")
-    repaired = repair_category_path(category)
-    category = sanitize_category(repaired)
+    category = sanitize_category(category)
     if not category:
         return Path("未分类")
-    parts = safe_category_segments(category)
-    safe_parts = [
-        sanitize_filename(p, "folder")
-        for p in parts
-        if _segment_looks_valid(p) and len(p) <= 120
-    ]
+    safe_parts = []
+    for part in category[1:].split("/"):
+        safe = INVALID_FS_CHARS.sub("", part).strip(". ")
+        if not safe or len(safe.encode("utf-8")) > 255:
+            break
+        safe_parts.append(safe)
     if not safe_parts:
         return Path("未分类")
     return Path(*safe_parts)
@@ -169,19 +165,36 @@ def _yaml_escape(value: str) -> str:
     return json.dumps(value, ensure_ascii=False)[1:-1]
 
 
-def resolve_output_path(
-    output_dir: Path,
-    note: NoteRecord,
-    used_names: dict,
-) -> Path:
+def preferred_output_path(output_dir: Path, note: NoteRecord) -> Path:
     folder = category_to_relative_path(note.category)
-    fallback = note.doc_guid[:8]
+    fallback = sanitize_filename(note.doc_guid[:8])
     base = sanitize_filename(note.title, fallback)
-    rel_dir = ensure_under_output_dir(output_dir, output_dir / folder)
-    safe_mkdir(rel_dir)
+    # 留出数字后缀和扩展名空间，也满足按字节计数的文件系统。
+    base = base.encode("utf-8")[:230].decode("utf-8", errors="ignore")
+    return output_dir / folder / f"{base}.md"
 
-    key = str(folder / base)
-    count = used_names.get(key, 0)
-    used_names[key] = count + 1
-    filename = f"{base}.md" if count == 0 else f"{base}_{count}.md"
-    return ensure_under_output_dir(output_dir, rel_dir / filename)
+
+def path_identity(path: Path) -> str:
+    """保守地将大小写与 Unicode 归一化等价路径视为同一输出槽位。"""
+    return unicodedata.normalize("NFC", str(path)).casefold()
+
+
+def resolve_output_path(
+    preferred: Path,
+    occupied: set[str],
+    reusable: Optional[Path] = None,
+) -> Path:
+    folder = require_plain_path(preferred.parent)
+    safe_mkdir(folder)
+    if reusable is not None:
+        return require_plain_path(reusable)
+
+    for index in count():
+        candidate = preferred if index == 0 else folder / f"{preferred.stem}_{index}.md"
+        if path_identity(candidate) in occupied:
+            continue
+        try:
+            candidate.lstat()
+        except FileNotFoundError:
+            return require_plain_path(candidate)
+    raise AssertionError("无法分配 Markdown 文件名")

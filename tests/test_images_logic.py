@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 from wiznote_export.images import (
     _extract_image_from_cache_file,
+    _store_image,
     localize_images,
 )
 
@@ -61,6 +62,24 @@ class ImagesLogicTests(unittest.TestCase):
             self.assertIn("images/photo.png", new_html)
             self.assertIn("images/photo.png", new_md)
             self.assertNotIn("photo.bin", new_md)
+
+    def test_different_images_never_overwrite_existing_copy(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            dest = base / "images" / "photo.png"
+            first = _store_image(dest, b"first image")
+            second = _store_image(dest, b"second image")
+            self.assertNotEqual(first, second)
+            self.assertEqual(first.read_bytes(), b"first image")
+            self.assertEqual(second.read_bytes(), b"second image")
+            self.assertEqual(_store_image(dest, b"second image"), second)
+
+    def test_oversized_images_are_not_written(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp).resolve() / "images" / "photo.png"
+            with patch("wiznote_export.images.MAX_IMAGE_WRITE_BYTES", 3):
+                self.assertIsNone(_store_image(dest, b"1234"))
+            self.assertFalse(dest.exists())
 
     def test_localize_images_accepts_electron_dir_for_compat(self):
         html = '<p><img src="http://example.com/none.png" alt="x"></p>'

@@ -1,15 +1,18 @@
 from __future__ import annotations
 
+import json
 import logging
+import os
 import re
+import stat
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import BinaryIO, Dict, Iterator, Optional, Tuple
 
 from ..config import iter_leveldb_dirs
 from ..constants import (
     CACHE_TAIL_READ_BYTES,
-    INDEXEDDB_CHUNK_WINDOW,
     MAX_CACHE_SCAN_BYTES,
     MAX_INDEXEDDB_FILE_BYTES,
 )
@@ -24,22 +27,23 @@ from ..metadata_parse import (
     DOC_META_RE,
     INFO_MD5_RE,
     choose_title,
-    clean_leveldb_category,
-    extract_v8_string,
     is_note_metadata_chunk,
-    parse_category_from_chunk,
+    parse_leveldb_category,
     parse_modified_from_chunk,
     parse_title_from_chunk,
     sanitize_category,
+    sanitize_electron_category,
     sanitize_title,
     slice_metadata_chunk,
 )
 from ..models import NoteRecord
+from .leveldb import LevelDBError, LevelDBLimit, snapshot_records
 
 logger = logging.getLogger(__name__)
 
 # Service Worker CacheStorage 相关常量
 _SW_CACHE_NAME_BYTES = b"wiz-note-resource"
+_GUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 _SW_CACHE_UUID_RE = re.compile(
     rb"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})"
 )
@@ -51,74 +55,75 @@ _SW_NOTE_URL_RE = re.compile(
 )
 
 
+_DATASCRIPT_MIN_BYTES = 500_000
+_MAX_SW_INDEX_BYTES = 1024 * 1024
+
+
+@contextmanager
+def _open_regular(path: Path) -> Iterator[Tuple[BinaryIO, int]]:
+    """限制在实际打开的普通文件上读取，避免 stat/open 竞态和特殊文件阻塞。"""
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags)
+    with os.fdopen(fd, "rb") as f:
+        info = os.fstat(f.fileno())
+        if not stat.S_ISREG(info.st_mode):
+            raise OSError("不是普通文件")
+        yield f, info.st_size
+
+
+def _read_prefix(path: Path, limit: int) -> bytes:
+    with _open_regular(path) as (f, _):
+        return f.read(limit)
+
+
 def parse_datascript_titles(electron_dir: Path) -> Dict[str, str]:
     """
     从 IndexedDB 的 Datascript 数据库 blob 文件中提取 doc_guid → title 映射。
     WizNote Electron 将本地笔记数据存储在 IndexedDB blob 中（Datascript 格式）。
     """
-    import json
-
     blob_root = electron_dir / "IndexedDB" / "http_wiznote-desktop_0.indexeddb.blob"
     if not blob_root.exists():
         return {}
 
-    # 自动发现 Datascript DB 文件（最大的 blob 文件，包含 Datascript JSON）
+    # 只读候选头部，避免为探测格式而载入整个 blob。
     target: Optional[Path] = None
+    target_size = 0
     for candidate in blob_root.rglob("*"):
-        if not candidate.is_file():
-            continue
         try:
-            size = candidate.stat().st_size
+            with _open_regular(candidate) as (f, size):
+                if not max(_DATASCRIPT_MIN_BYTES, target_size + 1) <= size <= MAX_INDEXEDDB_FILE_BYTES:
+                    continue
+                head = f.read(8)
         except OSError:
             continue
-        if size < 500_000:
-            continue
-        try:
-            head = candidate.read_bytes().__getitem__(slice(0, 8))
-            if b"\xff\x14\xff" not in head[:4]:
-                continue
-        except OSError:
-            continue
-        if target is None or size > target.stat().st_size:
-            target = candidate
+        if b"\xff\x14\xff" in head[:4]:
+            target, target_size = candidate, size
 
     if target is None:
         return {}
-
     try:
-        raw = target.read_bytes()
+        raw = _read_prefix(target, MAX_INDEXEDDB_FILE_BYTES + 1)
     except OSError:
         return {}
-
-    json_start = raw.find(b'{\x00"')
+    if len(raw) > MAX_INDEXEDDB_FILE_BYTES or b"\xff\x14\xff" not in raw[:4]:
+        return {}
+    json_start = raw.find(b'{\x00"\x00')
     if json_start < 0:
         return {}
     try:
-        decoded = raw[json_start:].decode("utf-16-le", errors="replace")
-    except Exception:
+        # raw_decode 处理字符串内的花括号并忽略外层 V8 后缀；只校验 JSON 部分。
+        end_bytes = len(raw) - (len(raw) - json_start) % 2
+        decoded = raw[json_start:end_bytes].decode("utf-16-le", "surrogatepass")
+        db, end = json.JSONDecoder().raw_decode(decoded)
+        decoded[:end].encode("utf-16-le")
+    except (ValueError, UnicodeError, RecursionError):
         return {}
-
-    # 找 JSON 结束位置
-    depth = 0
-    end = 0
-    for i, ch in enumerate(decoded):
-        if ch == "{":
-            depth += 1
-        elif ch == "}":
-            depth -= 1
-            if depth == 0:
-                end = i + 1
-                break
-    if not end:
+    if not isinstance(db, dict):
         return {}
-
-    try:
-        db = json.loads(decoded[:end])
-    except (json.JSONDecodeError, ValueError):
+    attrs = db.get("attrs")
+    eavt = db.get("eavt")
+    if not isinstance(attrs, list) or not isinstance(eavt, list):
         return {}
-
-    attrs = db.get("attrs", [])
-    eavt = db.get("eavt", [])
     try:
         doc_id_idx = attrs.index("doc/id")
         doc_title_idx = attrs.index("doc/title")
@@ -129,9 +134,11 @@ def parse_datascript_titles(electron_dir: Path) -> Dict[str, str]:
     eid_to_doc_id: Dict[int, str] = {}
     eid_to_title: Dict[int, str] = {}
     for datom in eavt:
-        if len(datom) < 3:
+        if not isinstance(datom, list) or len(datom) < 3:
             continue
         eid, attr_i, val = datom[0], datom[1], datom[2]
+        if type(eid) is not int or type(attr_i) is not int:
+            continue
         if attr_i == doc_id_idx and isinstance(val, str):
             eid_to_doc_id[eid] = val
         elif attr_i == doc_title_idx and isinstance(val, str):
@@ -150,71 +157,6 @@ def parse_datascript_titles(electron_dir: Path) -> Dict[str, str]:
     return result
 
 
-_GUID_RE = re.compile(
-    rb"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})"
-)
-_CATEGORY_LABEL = b"category"
-# category 字段向前回溯查找所属 doc_guid 的窗口
-_CATEGORY_GUID_LOOKBACK = 400
-
-
-def parse_leveldb_categories(electron_dir: Path) -> Dict[str, str]:
-    """
-    直接扫描 IndexedDB LevelDB，提取 doc_guid -> 分类路径 映射。
-
-    背景：笔记记录以 V8 结构化克隆序列化存储，其中 `docGuid` 因字符串去重
-    常被压缩为引用，导致依赖完整 `docGuid"$<guid>"` 的正则只能命中少量记录。
-    本函数改为定位每个 `category` 字段值（V8 字符串），再向前回溯最近的完整
-    GUID 作为其所属笔记，从而覆盖更多笔记。对同一 doc_guid 的多个候选，
-    经分段清理后选择层级最深的可信路径。
-    """
-    idb_dir = electron_dir / "IndexedDB"
-    if not idb_dir.exists():
-        return {}
-
-    candidates: Dict[str, List[str]] = {}
-    for leveldb in iter_leveldb_dirs(idb_dir):
-        for path in sorted(leveldb.iterdir()):
-            if path.suffix not in (".log", ".ldb"):
-                continue
-            data, _ = _read_leveldb_file(path)
-            if not data:
-                continue
-            search_start = 0
-            while True:
-                idx = data.find(_CATEGORY_LABEL, search_start)
-                if idx < 0:
-                    break
-                search_start = idx + len(_CATEGORY_LABEL)
-                raw_cat = extract_v8_string(data, search_start)
-                if not raw_cat or not raw_cat.startswith("/"):
-                    continue
-                before = data[max(0, idx - _CATEGORY_GUID_LOOKBACK) : idx]
-                gids = _GUID_RE.findall(before)
-                if not gids:
-                    continue
-                guid = gids[-1].decode()
-                candidates.setdefault(guid, []).append(raw_cat)
-
-    result: Dict[str, str] = {}
-    for guid, cats in candidates.items():
-        best = ""
-        best_key = (-1, -1)
-        for cat in cats:
-            cleaned = clean_leveldb_category(cat)
-            if not cleaned:
-                continue
-            key = (cleaned.count("/"), len(cleaned))
-            if key > best_key:
-                best_key = key
-                best = cleaned
-        if best:
-            result[guid] = best
-
-    logger.info("LevelDB 补充分类 %d 条", len(result))
-    return result
-
-
 def _find_sw_note_cache_dir(electron_dir: Path) -> Optional[Path]:
     """定位 Service Worker CacheStorage 中 wiz-note-resource 缓存目录。"""
     sw_root = electron_dir / "Service Worker" / "CacheStorage"
@@ -225,8 +167,10 @@ def _find_sw_note_cache_dir(electron_dir: Path) -> Optional[Path]:
             continue
         index_file = uuid_dir / "index.txt"
         try:
-            content = index_file.read_bytes()
+            content = _read_prefix(index_file, _MAX_SW_INDEX_BYTES + 1)
         except OSError:
+            continue
+        if len(content) > _MAX_SW_INDEX_BYTES:
             continue
         # index.txt 是 protobuf 格式：cache name 后紧跟 UUID
         marker_pos = content.find(_SW_CACHE_NAME_BYTES)
@@ -246,20 +190,84 @@ class LoadWarnings:
     indexeddb_files_skipped: int = 0
 
 
-def _read_leveldb_file(path: Path) -> Tuple[bytes, bool]:
-    """读取单个 LevelDB 文件；超大文件只读前 MAX_INDEXEDDB_FILE_BYTES。"""
-    try:
-        size = path.stat().st_size
-    except OSError:
-        return b"", False
-    truncated = size > MAX_INDEXEDDB_FILE_BYTES
-    try:
-        if truncated:
-            with path.open("rb") as f:
-                return f.read(MAX_INDEXEDDB_FILE_BYTES), True
-        return path.read_bytes(), False
-    except OSError:
-        return b"", False
+_MAX_LEVELDB_ENTRIES = 2_000_000
+_MAX_LEVELDB_KEYS = 1_000_000
+_MAX_LEVELDB_KEY_BYTES = 64 * 1024 * 1024
+_MAX_LEVELDB_NOTES = 100_000
+
+
+def _read_leveldb_file(path: Path, limit: int) -> bytes:
+    """完整读取普通文件；不能拿文件前缀当作完整快照。"""
+    with _open_regular(path) as (stream, size):
+        if size > limit:
+            raise LevelDBLimit("文件超过读取上限")
+        before = os.fstat(stream.fileno())
+        data = stream.read(size + 1)
+        after = os.fstat(stream.fileno())
+        if len(data) != size or (before.st_mtime_ns, before.st_ctime_ns) != (
+            after.st_mtime_ns, after.st_ctime_ns
+        ):
+            raise LevelDBError("读取期间文件发生变化")
+        return data
+
+
+def _parse_leveldb_value(value: Optional[bytes]) -> Optional[NoteRecord]:
+    if value is None:
+        return None
+    note = None
+    for m in DOC_META_RE.finditer(value):
+        chunk = slice_metadata_chunk(value, m.start())
+        if not is_note_metadata_chunk(chunk):
+            continue
+        if note is not None:  # 一条值无法唯一归属某条笔记时不使用。
+            return None
+        dm = DATA_MD5_RE.search(chunk)
+        im = INFO_MD5_RE.search(chunk)
+        data_mod, info_mod = parse_modified_from_chunk(chunk)
+        note = NoteRecord(
+            kb_guid=m.group(1).decode(),
+            doc_guid=m.group(2).decode(),
+            title=parse_title_from_chunk(chunk),
+            category=parse_leveldb_category(chunk),
+            data_md5=dm.group(1).decode() if dm else "",
+            info_md5=im.group(1).decode() if im else "",
+            data_modified=data_mod,
+            info_modified=info_mod,
+            deleted=bool(re.search(rb"deleted.{0,6}true", chunk)),
+            source="electron",
+            note_type="collaboration" if b"collaborationStatus" in chunk else "html",
+        )
+    return note
+
+
+def _active_note_metadata(directory: Path) -> Iterator[NoteRecord]:
+    # 按完整存储键比较序号（不跨数据库比较）。删除和较新的不可识别值也会盖过旧值。
+    latest: dict[bytes, Tuple[int, Optional[NoteRecord]]] = {}
+    key_bytes = note_count = 0
+    entries = snapshot_records(directory, _read_leveldb_file, MAX_INDEXEDDB_FILE_BYTES)
+    for i, (key, seq, value) in enumerate(entries):
+        if i >= _MAX_LEVELDB_ENTRIES:
+            raise LevelDBLimit("读取的存储条目超过上限")
+        prev = latest.get(key)
+        if prev is not None and seq < prev[0]:
+            continue
+        if prev is None:
+            key_bytes += len(key)
+            if len(latest) >= _MAX_LEVELDB_KEYS or key_bytes > _MAX_LEVELDB_KEY_BYTES:
+                raise LevelDBLimit("保留的存储键超过上限")
+        note = _parse_leveldb_value(value)
+        if prev is not None and seq == prev[0]:
+            if prev[1] != note:
+                raise LevelDBError("同一存储键及序号的元数据冲突")
+            continue
+        note_count += int(note is not None) - int(prev is not None and prev[1] is not None)
+        if note_count > _MAX_LEVELDB_NOTES:
+            raise LevelDBLimit("保留的笔记元数据超过上限")
+        latest[key] = (seq, note)
+    # 必须等整个活动快照验证完才交付，否则缺失文件可能掩盖更新或删除。
+    for _, note in latest.values():
+        if note is not None:
+            yield note
 
 
 def _merge_record(
@@ -275,7 +283,8 @@ def _merge_record(
         kb_guid=incoming.kb_guid,
         doc_guid=incoming.doc_guid,
         title=choose_title(prev.title, incoming.title) or prev.title or incoming.title,
-        category=sanitize_category(prev.category or incoming.category),
+        # 两个独立活动键没有可比较的版本；分类只有一致才采用。
+        category=prev.category if prev.category == incoming.category else "",
         html=incoming.html or prev.html,
         data_md5=incoming.data_md5 or prev.data_md5,
         info_md5=incoming.info_md5 or prev.info_md5,
@@ -290,97 +299,45 @@ def _merge_record(
 def parse_indexeddb_metadata(
     electron_dir: Path,
 ) -> Tuple[Dict[Tuple[str, str], NoteRecord], LoadWarnings]:
-    """按文件解析 IndexedDB，避免全局拼接导致后半段元数据丢失。"""
+    """按活动表和 WAL 的键值边界读取快照，不扫原始 SST 字节。"""
     warnings = LoadWarnings()
     records: Dict[Tuple[str, str], NoteRecord] = {}
-    idb_dir = electron_dir / "IndexedDB"
-    if not idb_dir.exists():
-        return records, warnings
-
-    for leveldb in iter_leveldb_dirs(idb_dir):
-        for path in sorted(leveldb.iterdir()):
-            if path.suffix not in (".log", ".ldb"):
-                continue
-            data, file_truncated = _read_leveldb_file(path)
-            if file_truncated:
-                warnings.indexeddb_truncated = True
-                logger.warning(
-                    "IndexedDB 文件过大已截断读取: %s (>%d MB)",
-                    path.name,
-                    MAX_INDEXEDDB_FILE_BYTES // (1024 * 1024),
-                )
-            if not data:
-                warnings.indexeddb_files_skipped += 1
-                continue
-
-            for m in DOC_META_RE.finditer(data):
-                chunk = slice_metadata_chunk(data, m.start())
-                if not is_note_metadata_chunk(chunk):
-                    continue
-                kb = m.group(1).decode()
-                doc = m.group(2).decode()
-                dm = DATA_MD5_RE.search(chunk)
-                im = INFO_MD5_RE.search(chunk)
-                data_mod, info_mod = parse_modified_from_chunk(chunk)
-                deleted = bool(re.search(rb"deleted.{0,6}true", chunk))
-                note_type = (
-                    "collaboration" if b"collaborationStatus" in chunk else "html"
-                )
-                title = sanitize_title(parse_title_from_chunk(chunk))
-                category = sanitize_category(parse_category_from_chunk(chunk))
-                key = (kb, doc)
-                _merge_record(
-                    records,
-                    key,
-                    NoteRecord(
-                        kb_guid=kb,
-                        doc_guid=doc,
-                        title=title,
-                        category=category,
-                        data_md5=dm.group(1).decode() if dm else "",
-                        info_md5=im.group(1).decode() if im else "",
-                        data_modified=data_mod,
-                        info_modified=info_mod,
-                        deleted=deleted,
-                        source="electron",
-                        note_type=note_type,
-                    ),
-                )
+    for leveldb in iter_leveldb_dirs(electron_dir / "IndexedDB"):
+        try:
+            for note in _active_note_metadata(leveldb):
+                _merge_record(records, (note.kb_guid, note.doc_guid), note)
+        except (OSError, LevelDBError) as exc:
+            warnings.indexeddb_truncated |= isinstance(exc, LevelDBLimit)
+            warnings.indexeddb_files_skipped += 1
+            logger.warning("跳过不完整的 IndexedDB 快照 %s: %s", leveldb.name, exc)
 
     logger.info("IndexedDB 解析到 %d 条笔记元数据", len(records))
     return records, warnings
 
 
+def _cache_head_limit(size: int) -> int:
+    if size > MAX_CACHE_SCAN_BYTES:
+        return max(MAX_CACHE_SCAN_BYTES - CACHE_TAIL_READ_BYTES, 0) or MAX_CACHE_SCAN_BYTES
+    return MAX_CACHE_SCAN_BYTES
+
+
 def _read_cache_file_head(path: Path) -> bytes:
-    """读取缓存文件头部；超大文件只读前 MAX_CACHE_SCAN_BYTES 字节。"""
+    """读取缓存文件头部；超大文件保留原有头尾扫描预算。"""
     try:
-        size = path.stat().st_size
+        with _open_regular(path) as (f, size):
+            return f.read(_cache_head_limit(size))
     except OSError:
         return b""
+
+
+def _read_cache_tail(f: BinaryIO, size: int, head_size: int) -> bytes:
     if size <= MAX_CACHE_SCAN_BYTES:
-        try:
-            return path.read_bytes()
-        except OSError:
-            return b""
-    head_len = max(MAX_CACHE_SCAN_BYTES - CACHE_TAIL_READ_BYTES, 0)
-    try:
-        with path.open("rb") as f:
-            return f.read(head_len or MAX_CACHE_SCAN_BYTES)
-    except OSError:
         return b""
-
-
-def _read_cache_file_tail(path: Path) -> bytes:
-    """读取超大缓存文件尾部，用于头部未命中时单独尝试。"""
-    try:
-        size = path.stat().st_size
-        if size <= MAX_CACHE_SCAN_BYTES:
-            return b""
-        with path.open("rb") as f:
-            f.seek(max(0, size - CACHE_TAIL_READ_BYTES))
-            return f.read(CACHE_TAIL_READ_BYTES)
-    except OSError:
+    tail_size = min(CACHE_TAIL_READ_BYTES, MAX_CACHE_SCAN_BYTES - head_size)
+    if tail_size <= 0:
         return b""
+    f.seek(size - tail_size)
+    return f.read(tail_size)
 
 
 def _extract_download_match(raw: bytes) -> Optional[re.Match]:
@@ -389,6 +346,78 @@ def _extract_download_match(raw: bytes) -> Optional[re.Match]:
     if m:
         return m
     return HISTORY_VIEW_URL_RE.search(text)
+
+
+def parse_cached_note_list(electron_dir: Path) -> Dict[Tuple[str, str], NoteRecord]:
+    """从 Chromium HTTP Cache 的笔记列表响应补充标题和分类元数据。"""
+    cache_dir = electron_dir / "Cache"
+    records: Dict[Tuple[str, str], NoteRecord] = {}
+    versions: Dict[Tuple[str, str], int] = {}
+    if not cache_dir.exists():
+        return records
+
+    marker = b"/ks/note/list/version/"
+    response_marker = b'{"returnCode"'
+    for path in cache_dir.rglob("*"):
+        if not path.is_file():
+            continue
+        raw = _read_cache_file_head(path)
+        endpoint = raw.find(marker)
+        if endpoint < 0:
+            continue
+        response_start = raw.find(response_marker, endpoint)
+        if response_start < 0 or response_start - endpoint > 64 * 1024:
+            continue
+
+        try:
+            text = raw[response_start:].decode("utf-8", "surrogateescape")
+            payload, end = json.JSONDecoder().raw_decode(text)
+            text[:end].encode("utf-8")
+        except (ValueError, UnicodeError, RecursionError):
+            continue
+        if not isinstance(payload, dict) or payload.get("returnCode") != 200:
+            continue
+
+        rows = payload.get("result")
+        if not isinstance(rows, list):
+            continue
+        for item in rows:
+            if not isinstance(item, dict):
+                continue
+            kb_guid = item.get("kbGuid")
+            doc_guid = item.get("docGuid")
+            if not all(isinstance(guid, str) and _GUID_RE.fullmatch(guid) for guid in (kb_guid, doc_guid)):
+                continue
+            key = (kb_guid, doc_guid)
+            try:
+                version = int(item.get("version") or 0)
+            except (TypeError, ValueError, OverflowError):
+                version = 0
+            previous_version = versions.get(key)
+            if previous_version is not None and version < previous_version:
+                continue
+            category = sanitize_electron_category(item["category"]) if isinstance(item.get("category"), str) else ""
+            if version == previous_version and records[key].category != category:
+                category = ""
+
+            records[key] = NoteRecord(
+                kb_guid=kb_guid,
+                doc_guid=doc_guid,
+                title=sanitize_title(item["title"]) if isinstance(item.get("title"), str) else "",
+                category=category,
+                data_md5=str(item.get("dataMd5") or ""),
+                info_md5=str(item.get("infoMd5") or ""),
+                data_modified=str(item.get("dataModified") or ""),
+                info_modified=str(item.get("infoModified") or ""),
+                deleted=item.get("deleted") is True,
+                source="electron",
+                note_type="unknown",
+            )
+            versions[key] = version
+
+    if records:
+        logger.info("HTTP Cache 笔记列表补充 %d 条元数据", len(records))
+    return records
 
 
 def parse_cache_html(electron_dir: Path) -> Dict[Tuple[str, str], NoteRecord]:
@@ -401,18 +430,25 @@ def parse_cache_html(electron_dir: Path) -> Dict[Tuple[str, str], NoteRecord]:
     for path in cache_dir.rglob("*"):
         if not path.is_file():
             continue
-        raw_head = _read_cache_file_head(path)
-        if not raw_head:
+        try:
+            with _open_regular(path) as (f, size):
+                head = f.read(_cache_head_limit(size))
+                m = _extract_download_match(head)
+                html = extract_html_from_cache(head, require_note_url=False) if m else None
+                if not m or not html:
+                    tail = _read_cache_tail(f, size, len(head))
+                    if tail:
+                        tail_match = _extract_download_match(tail)
+                        if m and tail_match and m.groups() != tail_match.groups():
+                            continue
+                        # 同一打开文件的 URL 可以位于另一段；不拼接中间缺失的正文。
+                        if m or tail_match:
+                            html = extract_html_from_cache(tail, require_note_url=False)
+                            if not html and not m:
+                                html = extract_html_from_cache(head, require_note_url=False)
+                            m = m or tail_match
+        except OSError:
             continue
-        m = _extract_download_match(raw_head)
-        html = extract_html_from_cache(raw_head)
-        tail = b""
-        if not m or not html:
-            tail = _read_cache_file_tail(path)
-            if tail and not m:
-                m = _extract_download_match(tail)
-            if tail and not html:
-                html = extract_html_from_cache(tail)
         if not m:
             continue
         if not html:
@@ -445,29 +481,28 @@ def parse_sw_cache_html(electron_dir: Path) -> Dict[Tuple[str, str], NoteRecord]
         if not path.is_file():
             continue
         try:
-            with path.open("rb") as f:
-                head = f.read(512)
+            with _open_regular(path) as (f, _):
+                head = f.read(min(512, MAX_CACHE_SCAN_BYTES))
+                m = _SW_NOTE_URL_RE.search(head)
+                if not m:
+                    continue
+                extra = f.read(MAX_CACHE_SCAN_BYTES - len(head) + 1)
         except OSError:
             continue
-        m = _SW_NOTE_URL_RE.search(head)
-        if not m:
-            continue
+        truncated = len(head) + len(extra) > MAX_CACHE_SCAN_BYTES
+        raw = head[m.end() :] + (extra[:-1] if truncated else extra)
         kb = m.group(1).decode()
         doc = m.group(2).decode()
-        content_start = m.end()
-        try:
-            raw = path.read_bytes()
-        except OSError:
-            continue
-        html_bytes = raw[content_start:]
-        try:
-            html = html_bytes.decode("utf-8", "replace")
-        except Exception:
-            continue
-        # 截断 </html> 之后的二进制尾部
-        end = html.rfind("</html>")
+        # 先按标签边界去掉二进制后缀，再严格解码；超限且不完整时不输出半篇正文。
+        end = raw.lower().rfind(b"</html>")
         if end >= 0:
-            html = html[: end + len("</html>")]
+            raw = raw[:end + len(b"</html>")]
+        elif truncated:
+            continue
+        try:
+            html = raw.decode("utf-8")
+        except UnicodeError:
+            continue
         if not html:
             continue
         title = sanitize_title(extract_title_from_html(html))
@@ -487,15 +522,31 @@ def parse_sw_cache_html(electron_dir: Path) -> Dict[Tuple[str, str], NoteRecord]
     return records
 
 
+def _choose_category(primary: str, *fallbacks: str) -> str:
+    current = sanitize_category(primary)
+    for fallback in fallbacks:
+        candidate = sanitize_category(fallback)
+        if not candidate:
+            continue
+        if not current:
+            current = candidate
+            continue
+
+        # 仅补全同名祖先下的子级；字符前缀不是同一目录的证据。
+        if candidate.startswith(current + "/"):
+            current = candidate
+    return current
+
+
 def load_electron_notes(
     electron_dir: Path,
 ) -> Tuple[Dict[Tuple[str, str], NoteRecord], LoadWarnings]:
-    """合并 IndexedDB 元数据、HTTP Cache HTML 以及 SW Cache HTML，并补充 Datascript 标题。"""
+    """合并 IndexedDB、Datascript、HTTP/SW Cache 和笔记列表元数据。"""
     meta, warnings = parse_indexeddb_metadata(electron_dir)
     cache = parse_cache_html(electron_dir)
     sw_cache = parse_sw_cache_html(electron_dir)
     ds_titles = parse_datascript_titles(electron_dir)
-    ldb_cats = parse_leveldb_categories(electron_dir)
+    list_meta = parse_cached_note_list(electron_dir)
 
     # SW Cache 与 HTTP Cache 合并：优先保留内容更长的
     all_html: Dict[Tuple[str, str], NoteRecord] = {}
@@ -510,60 +561,83 @@ def load_electron_notes(
             all_html[key] = s  # type: ignore[assignment]
 
     merged: Dict[Tuple[str, str], NoteRecord] = {}
-    all_keys = set(meta) | set(all_html)
+    all_keys = set(meta) | set(all_html) | set(list_meta)
     for key in all_keys:
         m = meta.get(key)
         c = all_html.get(key)
+        l = list_meta.get(key)
         doc_guid = key[1]
         ds_title = sanitize_title(ds_titles.get(doc_guid, ""))
-        ldb_cat = ldb_cats.get(doc_guid, "")
+        list_title = l.title if l else ""
+        list_category = l.category if l else ""
+
         if m and c:
             title = choose_title(
+                list_title,
+                ds_title,
                 m.title,
                 c.title,
                 extract_title_from_html(c.html),
-                ds_title,
             )
-            category = sanitize_category(m.category or c.category) or ldb_cat
             merged[key] = NoteRecord(
                 kb_guid=m.kb_guid,
                 doc_guid=m.doc_guid,
                 title=title,
-                category=category,
+                category=list_category or _choose_category(m.category, c.category),
                 html=c.html,
-                data_md5=m.data_md5,
-                info_md5=m.info_md5,
-                data_modified=m.data_modified,
-                info_modified=m.info_modified,
-                deleted=m.deleted,
+                data_md5=m.data_md5 or (l.data_md5 if l else ""),
+                info_md5=m.info_md5 or (l.info_md5 if l else ""),
+                data_modified=m.data_modified or (l.data_modified if l else ""),
+                info_modified=m.info_modified or (l.info_modified if l else ""),
+                deleted=m.deleted or (l.deleted if l else False),
                 source="electron",
                 note_type=m.note_type,
             )
         elif m:
-            title = choose_title(m.title, ds_title)
+            title = choose_title(list_title, ds_title, m.title)
             merged[key] = NoteRecord(
                 kb_guid=m.kb_guid,
                 doc_guid=m.doc_guid,
                 title=title,
-                category=sanitize_category(m.category) or ldb_cat,
+                category=list_category or m.category,
                 html=m.html,
-                data_md5=m.data_md5,
-                info_md5=m.info_md5,
-                data_modified=m.data_modified,
-                info_modified=m.info_modified,
-                deleted=m.deleted,
+                data_md5=m.data_md5 or (l.data_md5 if l else ""),
+                info_md5=m.info_md5 or (l.info_md5 if l else ""),
+                data_modified=m.data_modified or (l.data_modified if l else ""),
+                info_modified=m.info_modified or (l.info_modified if l else ""),
+                deleted=m.deleted or (l.deleted if l else False),
                 source=m.source,
                 note_type=m.note_type,
             )
         elif c:
-            title = choose_title(c.title, extract_title_from_html(c.html), ds_title)
+            title = choose_title(list_title, ds_title, c.title, extract_title_from_html(c.html))
             merged[key] = NoteRecord(
                 kb_guid=c.kb_guid,
                 doc_guid=c.doc_guid,
                 title=title,
-                category=sanitize_category(c.category) or ldb_cat,
+                category=list_category or c.category,
                 html=c.html,
+                data_md5=l.data_md5 if l else "",
+                info_md5=l.info_md5 if l else "",
+                data_modified=l.data_modified if l else "",
+                info_modified=l.info_modified if l else "",
+                deleted=l.deleted if l else False,
                 source=c.source,
                 note_type=c.note_type,
+            )
+        elif l:
+            title = choose_title(list_title, ds_title)
+            merged[key] = NoteRecord(
+                kb_guid=l.kb_guid,
+                doc_guid=l.doc_guid,
+                title=title,
+                category=l.category,
+                data_md5=l.data_md5,
+                info_md5=l.info_md5,
+                data_modified=l.data_modified,
+                info_modified=l.info_modified,
+                deleted=l.deleted,
+                source=l.source,
+                note_type=l.note_type,
             )
     return merged, warnings

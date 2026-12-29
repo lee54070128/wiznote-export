@@ -3,16 +3,30 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import sqlite3
 import sys
+from contextlib import closing
 from pathlib import Path
 
 from . import __version__
 from .config import DEFAULT_ELECTRON_DIR, DEFAULT_LEGACY_ROOT, ExportConfig
 from .exporter import NoteExporter
 from .logging_config import setup_logging
-from .state import ExportState
+from .metadata_parse import sanitize_category
+from .path_safety import require_plain_path
 
 logger = logging.getLogger(__name__)
+
+
+def _parse_category_override(value: str) -> tuple[str, str]:
+    guid, separator, category = value.partition("=")
+    normalized_guid = guid.strip().lower()
+    normalized_category = sanitize_category(category.strip())
+    if not separator or not normalized_guid or not normalized_category:
+        raise argparse.ArgumentTypeError(
+            "分类覆盖格式应为 DOC_GUID=/完整/分类/路径"
+        )
+    return normalized_guid, normalized_category
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -62,6 +76,20 @@ def build_parser() -> argparse.ArgumentParser:
         help="旧版客户端 ~/.wiznote 根目录",
     )
     export_p.add_argument(
+        "--category-source",
+        type=Path,
+        help="旧知识库 Markdown 根目录（按 frontmatter 的 wiz_doc_guid / wiz_category 回填）",
+    )
+    export_p.add_argument(
+        "--category-override",
+        dest="category_overrides",
+        action="append",
+        type=_parse_category_override,
+        default=[],
+        metavar="DOC_GUID=/分类/路径",
+        help="按笔记 GUID 显式覆盖分类，可重复指定",
+    )
+    export_p.add_argument(
         "--full",
         action="store_true",
         help="全量重导（忽略增量状态，覆盖已导出文件）",
@@ -75,6 +103,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--include-deleted",
         action="store_true",
         help="包含已删除笔记",
+    )
+    export_p.add_argument(
+        "--prune-orphans",
+        action="store_true",
+        help="清理脚本已确认迁移的旧 Markdown（默认保留）",
     )
 
     status_p = sub.add_parser("status", help="查看导出状态统计")
@@ -110,6 +143,13 @@ def cmd_export(args: argparse.Namespace) -> int:
             skip_deleted=not args.include_deleted,
         )
 
+    if args.category_source is not None:
+        config.category_source = args.category_source.expanduser()
+    config.category_overrides.update(dict(args.category_overrides))
+
+    if args.prune_orphans:
+        config.prune_orphans = True
+
     exporter = NoteExporter(config)
     try:
         result = exporter.run()
@@ -127,14 +167,15 @@ def cmd_export(args: argparse.Namespace) -> int:
 
 
 def cmd_status(args: argparse.Namespace) -> int:
-    state_path = args.output.expanduser() / ".wiznote-export" / "state.db"
-    if not state_path.exists():
+    directory = args.output.expanduser().resolve() / ".wiznote-export"
+    state_path = require_plain_path(directory / "state.db")
+    if not state_path.is_file():
         logger.error("未找到状态库: %s", state_path)
         return 1
-    with ExportState(state_path) as state:
-        summary = state.summary()
+    with closing(sqlite3.connect(state_path.as_uri() + "?mode=ro", uri=True)) as conn:
+        summary = dict(conn.execute("SELECT status, COUNT(*) FROM export_state GROUP BY status"))
     print(json.dumps(summary, ensure_ascii=False, indent=2))
-    last = args.output.expanduser() / ".wiznote-export" / "last_run.json"
+    last = require_plain_path(directory / "last_run.json")
     if last.exists():
         print("\n上次运行:")
         print(last.read_text(encoding="utf-8"))
@@ -152,6 +193,9 @@ def cmd_init_config(args: argparse.Namespace) -> int:
         "skip_deleted": True,
         "write_frontmatter": True,
         "body_width": 0,
+        "prune_orphans": False,
+        "category_source": None,
+        "category_overrides": {},
     }
     args.output.write_text(
         json.dumps(sample, ensure_ascii=False, indent=2), encoding="utf-8"

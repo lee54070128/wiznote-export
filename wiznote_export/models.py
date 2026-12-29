@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hashlib
+import json
 from dataclasses import dataclass
 from typing import Optional
 
@@ -30,13 +32,11 @@ class NoteRecord:
     @property
     def fingerprint(self) -> str:
         """用于增量比对的指纹。"""
-        return "|".join(
-            [
-                str(EXPORT_LOGIC_VERSION),
-                self.data_md5,
-                self.info_md5,
-                self.data_modified,
-                self.info_modified,
-                str(len(self.html)),
-            ]
+        fields = (
+            self.kb_guid, self.doc_guid, self.title, self.category,
+            self.data_md5, self.info_md5, self.data_modified, self.info_modified,
+            self.deleted, self.source, self.note_type,
+            hashlib.sha256(self.html.encode("utf-8", "surrogatepass")).hexdigest(),
         )
+        digest = hashlib.sha256(json.dumps(fields, separators=(",", ":")).encode("ascii"))
+        return f"{EXPORT_LOGIC_VERSION}|{digest.hexdigest()}"
